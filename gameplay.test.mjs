@@ -5,6 +5,7 @@ import {executeGameplay,prepareGameplay,reconcileGameplay,inspectGameplay,inspec
 import {ordinaryHuman} from './living-actor.mjs';
 import {contextualWindows} from './system-windows.mjs';
 import {emptyWorld} from './world-registry.mjs';
+import {adventurerProfession} from './adventurer-contracts.mjs';
 const q={requestId:'one',campaignId:'alpha',expectedRevision:0,actorId:'a',intent:'practice',targetId:'stone',rulesVersion:'b02b'};
 function provider(s=fixture('alpha'),mode='normal'){
  let state=s,revision=0,writes=0;
@@ -19,6 +20,24 @@ test('gameplay reconciles lost acknowledgement and fails closed on absent commit
  const after=provider(fixture('alpha'),'after'),before=provider(fixture('alpha'),'before');
  assert.equal((await executeGameplay(after,q,'player')).status,'committed');assert.equal(after.writes(),1);await assert.rejects(executeGameplay(before,q,'player'),/unconfirmed/);assert.equal(before.writes(),0);
  const snap=await before.read();assert.throws(()=>reconcileGameplay(snap,q,'player'),/unconfirmed/);assert.throws(()=>inspectGameplay(snap,'alpha','other','a'),/unauthorized/);assert.equal(prepareGameplay(snap,q,'other').result.reason,'gameplay-scope');assert.throws(()=>prepareGameplay(snap,q,'player',{worldTurns:6}),/budget/);
+});
+
+test('H gameplay reports confirmed autonomous attacks on the player without exposing unrelated NPC actions or repeating them',async()=>{
+ const s=fixture('alpha');s.world=emptyWorld('gm');s.actors.a.living=ordinaryHuman('Traveller');
+ const npc=(name,location)=>({controller:'world',location,mana:100,attribute:100,proficiency:2,knowledge:[],living:ordinaryHuman(name),agency:{personality:{ambition:60,diligence:60,caution:20,compassion:20,sociability:20},relationships:{},goals:[],memory:[],consents:[],shareable:[],carePolicy:'open',routine:{interval:100,nextAt:0}}});
+ s.actors.b=npc('Unidentified attacker','yard');s.actors.c=npc('Remote attacker','elsewhere');
+ s.actors.d={controller:'other',location:'elsewhere',mana:100,attribute:14,proficiency:2,knowledge:[],living:ordinaryHuman('Remote victim')};
+ const attack=(actorId,opponent,location,damage)=>({location,progress:0,context:{actorId,description:'An assault',cost:1,seconds:5,dc:1,uses:1,requiresKnowledge:[],successFacts:[]},combat:{kind:'strike',opponent,damage,damageKind:'kinetic',repeatable:true,fatal:false}});
+ s.targets.localAttack=attack('b','a','yard',24);s.targets.remoteAttack=attack('c','d','elsewhere',12);
+ for(const [actorId,targetId] of [['b','localAttack'],['c','remoteAttack']])s.actors[actorId].agency.goals.push({id:'attack',targetId,intent:'attempt',motive:'survival',priority:100,repeat:true,done:false});
+ validate(s);const p=provider(s,'after'),out=await executeGameplay(p,q,'player',{worldTurns:2});assert.equal(out.status,'committed');
+ const saved=await p.read(),n=JSON.parse(saved.text);assert.equal(n.revision,3);assert.ok(n.actors.a.living.health.hp<100);assert.ok(n.actors.d.living.health.hp<100);
+ const panel=out.action.windows.find(x=>x.kind==='incoming-combat');assert.ok(panel);assert.equal(panel.rows.filter(x=>x.label==='Damage received').length,1);assert.equal(panel.rows.find(x=>x.label==='Damage received').value,100-n.actors.a.living.health.hp);
+ assert.ok(!JSON.stringify(panel).includes('Remote'));assert.ok(!JSON.stringify(panel).includes('Unidentified attacker'));assert.ok(out.current.status.windows.some(x=>x.kind==='resources'));
+ assert.deepEqual(await executeGameplay(p,q,'player',{worldTurns:5}),out);assert.deepEqual(await p.read(),saved);assert.equal(p.writes(),1);
+ const later=structuredClone(n);later.actors.a.living.health.hp=50;
+ const historical=reconcileGameplay({text:JSON.stringify(later)},q,'player');assert.deepEqual(historical.action,out.action);
+ const ordinary=await executeGameplay(provider(s),q,'player',{worldTurns:0});assert.ok(!ordinary.action.windows.some(x=>x.kind==='incoming-combat'));
 });
 
 test('ordinary freeform attack needs no authored strike and commits exactly once through the gameplay host',async()=>{
@@ -41,6 +60,8 @@ test('ordinary freeform attack needs no authored strike and commits exactly once
  const request={...q,targetId:plan.targetId,intent:plan.intent,inputs:plan.inputs};
  const out=await executeGameplay(p,request,'player',{worldTurns:0});assert.equal(out.status,'committed');assert.equal(out.success,true);
  const after=await p.read(),n=JSON.parse(after.text);assert.equal(n.actors.b.living.health.hp,88);assert.equal(n.actors.a.mana,0);assert.equal(n.actors.a.living.health.stamina,15);assert.equal(n.time,5);assert.equal(n.targets[plan.targetId].combat.fatal,undefined);
+ const contact=out.action.windows.find(x=>x.kind==='combat-strike');assert.ok(contact);assert.equal(contact.rows.find(x=>x.label==='Outcome').value,'Contact made');assert.equal(contact.rows.find(x=>x.label==='Damage').value,100-n.actors.b.living.health.hp);assert.equal(contact.rows.find(x=>x.label==='Damage').unit,'HP');
+ assert.equal(contact.rows.find(x=>x.label==='Opponent').value,'b');assert.equal(contact.rows.find(x=>x.label==='Condition'),undefined);assert.ok(!contact.rows.some(x=>['guard','nativeAbsorbed','intrinsicProtection'].includes(x.label)));
  assert.equal(inspect(n).reason,'combat-recovering');
  assert.deepEqual(await executeGameplay(p,request,'player',{worldTurns:0}),out);assert.equal(p.writes(),1);assert.deepEqual(await p.read(),after);
 });
@@ -98,4 +119,114 @@ test('G03 local exploration discovers ordinary evidence, opens a surveyed passag
  const recovered=await act('salvage','gather');assert.equal(recovered.out.success,true);const after=await p.read(),n=JSON.parse(after.text);assert.equal(n.goods.stocks.a.fragment,1);assert.equal(n.goods.stocks.cache.fragment,undefined);assert.ok(!(await options()).some(x=>x.targetId==='salvage'));
  assert.deepEqual(await executeGameplay(p,recovered.request,'player',{worldTurns:5}),recovered.out);assert.deepEqual(await p.read(),after);
  assert.equal((await act('exit','move')).out.success,true);const final=JSON.parse((await p.read()).text);assert.equal(final.actors.a.location,'yard');assert.equal(final.actors.a.mana,97);assert.ok(!final.actors.a.knowledge.includes('fact-secret'));
+});
+
+
+test('G03 independent travelling companion follows a witnessed known passage, not an undiscovered one',async()=>{
+ const s=fixture('alpha');s.world=emptyWorld('gm');s.actors.a.living=ordinaryHuman('Explorer');
+ s.actors.b={controller:'world',location:'yard',mana:100,attribute:14,proficiency:2,knowledge:['fact-passage'],living:ordinaryHuman('Guide'),agency:{personality:{ambition:80,diligence:80,caution:40,compassion:70,sociability:70},relationships:{a:{trust:90,respect:0,affection:0,fear:0,resentment:0,loyalty:0,dependence:0,compatibility:0}},goals:[],memory:[],consents:[],shareable:[],carePolicy:'trusted',routine:{interval:1,nextAt:0}}};
+ s.world.entities.chamber={kind:'ruin-chamber',name:'Surveyed chamber',summary:'A known concealed entrance.',links:[],revision:0};
+ s.world.facts['fact-passage']={entityId:'chamber',text:'The concealed entrance has been surveyed.',kind:'fact',discovery:'resolved',revision:0};s.actors.a.knowledge.push('fact-passage');
+ Object.assign(s.targets,{greet:{location:'yard',progress:0,social:{npc:'b',kind:'greet',seconds:60}},enter:{location:'yard',progress:0,travel:{to:'chamber',cost:2,seconds:60,requires:['walk'],concealed:true,knowledge:'fact-passage'}},exit:{location:'chamber',progress:0,travel:{to:'yard',cost:2,seconds:60,requires:['walk']}}});
+ validate(s);
+ const p=provider(s),state=async host=>JSON.parse((await host.read()).text);
+ const act=async(host,intent,targetId,inputs,worldTurns=0)=>{const n=await state(host),request={...q,requestId:'journey-'+n.revision,expectedRevision:n.revision,intent,targetId,...(inputs?{inputs}:{})};const out=await executeGameplay(host,request,'player',{worldTurns});assert.equal(out.status,'committed',JSON.stringify(out));return {out,request};};
+ const accepted=await act(p,'interact','greet',{purpose:'invite-party',utterance:'Shall we explore the chamber together?'});
+ assert.equal(accepted.out.social.outcome,'accepted');
+ const before=await state(p),unaware=structuredClone(before);unaware.actors.b.knowledge=[];
+ const unknown=provider(unaware);const alone=await act(unknown,'move','enter',undefined,1);
+ assert.equal(alone.out.current.party[0].together,false);assert.equal((await state(unknown)).actors.b.location,'yard');assert.deepEqual((await state(unknown)).actors.b.knowledge,[]);
+ const tired=structuredClone(before);tired.actors.b.mana=1;const low=provider(tired);assert.equal((await act(low,'move','enter',undefined,1)).out.current.party[0].together,false);
+ const entered=await act(p,'move','enter',undefined,1),inside=await state(p);
+ assert.equal(entered.out.current.party[0].together,true);assert.equal(inside.actors.b.location,'chamber');assert.equal(inside.actors.b.mana,98);assert.equal(inside.actors.a.mana,98);assert.equal(inside.time-before.time,120);
+ const saved=await p.read();assert.deepEqual(await executeGameplay(p,entered.request,'player',{worldTurns:5}),entered.out);assert.deepEqual(await p.read(),saved);
+ const returned=await act(p,'move','exit',undefined,1),home=await state(p);assert.equal(returned.out.current.party[0].together,true);assert.equal(home.actors.b.location,'yard');assert.equal(home.actors.b.mana,96);assert.equal(home.actors.a.mana,96);
+});
+
+test('G03 ordinary adventurer earns guild credibility, agrees terms with a local fieldworker and shares real wages',async()=>{
+ const s=fixture('alpha'),guild='guild-adventurers';s.world=emptyWorld('gm');s.actors.a.living=ordinaryHuman('Recruit');
+ s.actors.b={controller:'world',location:'yard',mana:100,attribute:14,proficiency:2,knowledge:[],living:ordinaryHuman('Fieldworker'),career:{adventuring:{cp:4,skills:['fieldcraft','monster-lore'],qualifications:['field-license'],reputation:2}},agency:{personality:{ambition:70,diligence:75,caution:60,compassion:65,sociability:55},relationships:{},goals:[],memory:[],consents:[],shareable:[],carePolicy:'trusted',routine:{interval:3600,nextAt:3600}}};
+ s.world.entities[guild]={kind:'guild',name:'Adventurers Guild',summary:'Local fieldwork charter.',links:[],revision:0};
+ s.economy={balances:{a:12,b:10,[guild]:20},professions:{adventuring:adventurerProfession()}};
+ s.organisations={[guild]:{roles:{member:{title:'Member',rank:0,permissions:[]},leader:{title:'Leader',rank:1,permissions:['appoint']}},members:{b:{role:'leader',standing:1,joinedAt:0}},entryRole:'member',open:true,objectives:{}}};
+ const prof=(kind,extra)=>({location:'yard',progress:0,profession:{kind,profession:'adventuring',minimumCP:0,cost:1,seconds:60,dc:1,cp:0,uses:12,requiresSkills:[],requiresQualifications:[],wage:0,fee:0,employer:guild,reputation:0,...extra}});
+ Object.assign(s.targets,{greet:{location:'yard',progress:0,social:{npc:'b',kind:'greet',seconds:60}},join:{location:'yard',progress:0,organisation:{id:guild,kind:'join',seconds:60,cost:0,uses:10}},field:prof('apprentice',{skill:'fieldcraft',cp:1}),lore:prof('apprentice',{skill:'monster-lore',cp:1}),license:prof('qualify',{minimumCP:2,requiresSkills:['fieldcraft','monster-lore'],qualification:'field-license',fee:1}),duty:prof('work',{requiresQualifications:['field-license'],requiresSkills:['fieldcraft'],cp:1,wage:2,reputation:1})});
+ validate(s);const p=provider(s),state=async()=>JSON.parse((await p.read()).text),projection=async()=>inspectGameplay(await p.read(),'alpha','player','a');
+ const act=async(intent,targetId,inputs)=>{const n=await state(),request={...q,requestId:'field-'+n.revision,expectedRevision:n.revision,intent,targetId,...(inputs?{inputs}:{})};const out=await executeGameplay(p,request,'player',{worldTurns:0});assert.equal(out.status,'committed',JSON.stringify(out));return {out,request};};
+ const terms={purpose:'invite-party',rewardShare:50,expenseShare:0,utterance:'Would you take fieldwork with me for an equal share?'};
+ assert.equal((await projection()).partyInvitations[0].targetId,'greet');assert.equal((await act('interact','greet',terms)).out.social.outcome,'declined');
+ await act('join','join');await act('apprentice','field');await act('apprentice','lore');await act('qualify','license');
+ assert.equal((await act('interact','greet',terms)).out.social.outcome,'declined');
+ await act('work','duty');await act('work','duty');assert.equal((await state()).economy.balances.a,15);
+ const before=await state(),accepted=await act('interact','greet',terms);assert.equal(accepted.out.social.outcome,'accepted');assert.equal(accepted.out.current.party[0].rewardShare,50);assert.equal(accepted.out.current.partyInvitations,undefined);
+ assert.deepEqual((await state()).actors.b.agency.relationships.a,before.actors.b.agency.relationships.a);
+ const reward=await act('work','duty'),n=await state();assert.equal(n.economy.balances.a,16);assert.equal(n.economy.balances.b,11);assert.equal(n.economy.balances[guild],15);assert.ok(reward.out.action.windows.some(x=>x.kind==='party-reward'));
+ const saved=await p.read();assert.deepEqual(await executeGameplay(p,reward.request,'player',{worldTurns:5}),reward.out);assert.deepEqual(await p.read(),saved);
+ const exit=await act('interact','greet',{purpose:'leave-party',agreement:accepted.request.requestId,utterance:'We should part company here.'});assert.equal(exit.out.social.outcome,'withdrawn');assert.equal(exit.out.current.party,undefined);
+});
+
+
+test('portable native anatomy preserves personal resources and capability gates across Spatial, Genesis and Covenant practice',async()=>{
+ const {nativeProgressionOptions}=await import('./engine.mjs');
+ const {candidateDimensionalLaw}=await import('./dimensional.mjs');
+ const {candidateTransmutationLaw}=await import('./transmutation.mjs');
+ const {candidateCovenantLaw}=await import('./covenant.mjs');
+ for(const [key,lawDef,first,locked,recovery,resource] of [
+  ['dimensional',candidateDimensionalLaw(),'axis-1','facet-1',{kind:'recover',effort:6},'sru'],
+  ['transmutation',candidateTransmutationLaw('fruit','biomass'),'cellular-axis','cellular-channel-1',{kind:'generate-charge',amount:4},'gcu'],
+  ['covenant',candidateCovenantLaw(),'facet-1','axis-1',{kind:'resonate',amount:4},'cru']
+ ]){
+  let s=fixture('portable-'+key);s.world=emptyWorld('gm');s.actors.a.living=ordinaryHuman('Practitioner');s.actors.a.attribute=100;
+  const law='foundation-'+key,intent='cultivate-'+key,exercise=(kind,extra={},location='yard')=>({location,progress:0,[key]:{law,kind,seconds:8,dc:1,...extra}});
+  const targets={localRecovery:exercise(recovery.kind,Object.fromEntries(Object.entries(recovery).filter(([k])=>k!=='kind'))),remoteOpening:exercise('open-position',{subject:first},'remote-study'),remoteLocked:exercise('open-position',{subject:locked},'remote-study')};
+  const inputs={[key+'Laws']:{[law]:lawDef},[key+'Enroll']:{a:{law,talent:{group:key,disciplines:[key],profile:'F'}}},targets};
+  if(key==='dimensional')targets.awaken=exercise('awaken');
+  if(key==='transmutation'){
+   Object.assign(inputs,{items:{fruit:{name:'Fruit',kind:'food'},biomass:{name:'Substrate',kind:'material'}},entities:{lab:{kind:'site',name:'Nutrient supply',summary:'Finite stock',links:[]}},stocks:{a:{},lab:{fruit:4}}});
+   targets.gatherFruit={location:'yard',progress:0,goods:{kind:'gather',item:'fruit',vendor:'lab',quantity:4,price:0,cost:0,seconds:1,dc:0,uses:1}};
+   targets.awaken={location:'yard',progress:0,context:{actorId:'a',description:'Perceive cellular structure',dc:1,cost:0,seconds:2,uses:1,requiresKnowledge:[],successFacts:[]},transmutationUse:{law,application:'perceive'}};
+   targets.nourish=exercise('nourish',{amount:4});
+  }
+  if(key==='covenant'){
+   s.actors.spirit={controller:'spirit-player',location:'yard',mana:100,attribute:50,proficiency:2,knowledge:[],living:ordinaryHuman('Spirit')};
+   // The ordinary world registry and spirit definition establish the
+   // independent participant; perception cannot manufacture an agreement.
+   const known=resolve(s,{requestId:'spirit-definition',campaignId:s.campaignId,rulesVersion:s.rulesVersion,expectedRevision:s.revision,intent:'gm-register',inputs:{entities:{echo:{kind:'spirit',name:'Echo',summary:'Independent local spirit',links:[{kind:'actor',id:'spirit'}]}},facts:{'fact-echo':{entityId:'echo',kind:'fact',text:'A local spirit exists.',discovery:'narrative'}}}},'gm');
+   assert.equal(known.result.status,'committed',JSON.stringify(known.result));s=known.state;
+   const revealed=resolve(s,{requestId:'spirit-knowledge',campaignId:s.campaignId,rulesVersion:s.rulesVersion,expectedRevision:s.revision,intent:'gm-reveal',inputs:{actorId:'spirit',facts:['fact-echo']}},'gm');
+   assert.equal(revealed.result.status,'committed',JSON.stringify(revealed.result));s=revealed.state;
+   inputs.spirits={spirit:{fact:'fact-echo',axis:1,nature:'wind'}};
+   targets.awaken=exercise('perceive-spirit',{subject:'spirit'});
+  }
+  const registered=resolve(s,{requestId:'native-curriculum',campaignId:s.campaignId,rulesVersion:s.rulesVersion,expectedRevision:s.revision,intent:'gm-register',inputs},'gm');assert.equal(registered.result.status,'committed',JSON.stringify({key,result:registered.result}));s=registered.state;
+  const request=(targetId,action=intent)=>({requestId:'training-'+s.revision,campaignId:s.campaignId,rulesVersion:s.rulesVersion,expectedRevision:s.revision,actorId:'a',targetId,intent:action});
+  const act=(id,action=intent)=>{const q=request(id,action),r=resolve(s,q,'player');assert.equal(r.result.status,'committed',JSON.stringify({key,id,result:r.result}));assert.equal(r.result.success,true);s=r.state;validate(s);assert.deepEqual(resolve(s,q,'player'),r);return r;};
+  assert.ok(!nativeProgressionOptions(s,'a','player').some(x=>x.subject===first&&x.kind==='open-position'));
+  act('awaken',key==='transmutation'?'attempt':intent);
+  if(key==='transmutation'){act('gatherFruit','gather');act('nourish');act('localRecovery');}
+  if(key==='covenant')act('localRecovery');
+  const before=JSON.stringify(s),choices=nativeProgressionOptions(s,'a','player'),option=choices.find(x=>x.kind==='open-position'&&x.subject===first);
+  assert.equal(JSON.stringify(s),before);assert.ok(option,JSON.stringify({key,choices}));assert.equal(option.source,'contextual');assert.ok(!choices.some(x=>x.subject===locked&&x.kind==='open-position'));assert.equal(s.targets[option.targetId],undefined);
+  const unsuitable=structuredClone(s);delete unsuitable.targets.localRecovery;assert.ok(!nativeProgressionOptions(unsuitable,'a','player').some(x=>x.kind==='open-position'&&x.subject===first));
+  const reserve=s[key].a[resource],proofs=[...s[key].a.proofs],remote=structuredClone(s.targets.remoteOpening),time=s.time;
+  // The same local practice is independently selected by a motivated
+  // practitioner. No authored goal, rank award or remote travel is needed.
+  {
+   const npc=structuredClone(s);npc.actors.a.controller='world';npc.actors.a.agency={personality:{ambition:90,diligence:90,caution:20,compassion:20,sociability:20},relationships:{},goals:[],memory:[],consents:[],shareable:[],carePolicy:'open',routine:{interval:1,nextAt:0}};
+   const turn={requestId:'portable-npc-'+key,campaignId:npc.campaignId,rulesVersion:npc.rulesVersion,expectedRevision:npc.revision,actorId:'a',targetId:'a',intent:'npc-turn'};
+   const inactive=structuredClone(npc);inactive.actors.a.agency.personality.ambition=10;inactive.actors.a.agency.personality.diligence=10;
+   const idle=resolve(inactive,turn,'world');assert.equal(idle.result.reason,'no-feasible-goal');assert.equal(idle.state,inactive);
+   // With depleted native reserves, an actual paid recovery must be
+   // selected instead. The next turn then funds the same opening.
+   const drained=structuredClone(npc);drained[key].a[resource]=0;validate(drained);
+   const recovered=resolve(drained,turn,'world');assert.equal(recovered.result.status,'committed',JSON.stringify({key,result:recovered.result}));assert.equal(recovered.result.success,true);assert.equal(recovered.result.npcAction.targetId,'localRecovery');assert.ok(recovered.state[key].a[resource]>0);assert.deepEqual(recovered.state[key].a.open,drained[key].a.open);assert.deepEqual(recovered.state[key].a.proofs,proofs);assert.ok(recovered.state.actors.a.mana<drained.actors.a.mana);assert.equal(recovered.state.targets[option.targetId],undefined);validate(recovered.state);assert.deepEqual(resolve(recovered.state,turn,'world'),recovered);
+   const next=structuredClone(recovered.state);next.time=Math.max(next.time,next.actors.a.agency.routine.nextAt);
+   const practice=resolve(next,{...turn,requestId:turn.requestId+'-practice',expectedRevision:next.revision},'world');assert.equal(practice.result.status,'committed',JSON.stringify({key,result:practice.result}));assert.equal(practice.result.success,true);assert.equal(practice.result.npcAction.targetId,option.targetId);assert.ok(practice.state[key].a.open.includes(first));assert.ok(practice.state[key].a[resource]<next[key].a[resource]);validate(practice.state);
+   const reply=resolve(npc,turn,'world');assert.equal(reply.result.status,'committed',JSON.stringify({key,result:reply.result}));assert.equal(reply.result.success,true);assert.equal(reply.result.npcAction.targetId,option.targetId);assert.ok(reply.state[key].a.open.includes(first));assert.ok(reply.state[key].a[resource]<reserve);assert.deepEqual(reply.state[key].a.proofs,proofs);assert.deepEqual(reply.state.targets.remoteOpening,remote);assert.equal(reply.state.actors.a.location,npc.actors.a.location);assert.equal(reply.state.time,time+option.seconds);validate(reply.state);assert.deepEqual(resolve(reply.state,turn,'world'),reply);
+  }
+  act(option.targetId);
+  assert.ok(s[key].a.open.includes(first));assert.ok(s[key].a[resource]<reserve);assert.deepEqual(s[key].a.proofs,proofs);assert.deepEqual(s.targets.remoteOpening,remote);assert.equal(s.time,time+option.seconds);
+  assert.ok(!nativeProgressionOptions(s,'a','player').some(x=>x.kind==='open-position'&&x.subject===first));
+  if(key==='covenant')assert.equal(s.covenantPacts,undefined);
+ }
 });

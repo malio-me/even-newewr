@@ -15,12 +15,68 @@ export function validateHuntContract(s,t){
  const animal=s.actors[h?.actor],trophy=s.targets[h?.trophy]?.goods;
  if(!h||Object.keys(h).some(k=>!['actor','trophy','qualification'].includes(k))||p.kind!=='sell'||p.vendor!==guild||p.quantity!==1||p.uses>1||!animal?.wildlife||!animal.wildlife.aggressive||!trophy||trophy.carcass?.actor!==h.actor||trophy.item!==p.item||!['field-license','hazard-license'].includes(h.qualification)||!s.economy.professions.adventuring?.qualifications.includes(h.qualification))throw Error('invalid hunt contract');
 }
+// The action journal records only actual positive damage in a co-located
+// accepted party. An invitation, an attempted miss or mere presence is not
+// combat contribution. No additional kill ledger or loot owner.
+export function recordHuntContribution(s,q,t,result){
+ const c=result.combat,animal=s.actors[c?.opponent];
+ // A cover must actually absorb damage, or an opening must be consumed
+ // by a landed damaging strike. Establishing an unused stance earns nothing.
+ const support=c?.coordination,cover=support?.cover,opening=support?.opening;
+ if(result.success===true&&c?.kind==='strike'&&c.hit===true&&t.context?.actorId===q.actorId&&t.combat?.opponent===c.opponent){
+  const evidence=[];
+  for(const [kind,provider,beneficiary,creature,amount] of [
+   ['cover',cover,c.opponent,q.actorId,support?.absorbed],
+   ['opening',opening,q.actorId,c.opponent,c.damage]
+  ]){
+   if(!provider||!Number.isSafeInteger(amount)||amount<=0||!s.actors[creature]?.wildlife?.aggressive)continue;
+   const agreements=partyAgreements(s,provider).filter(p=>p.rewardShare>0&&[p.leader,p.companion].includes(beneficiary)&&provider!==beneficiary&&together(s,p)&&s.actors[provider].location===t.location&&s.actors[creature].location===t.location).map(p=>p.id);
+   if(agreements.length)evidence.push({kind,actor:provider,beneficiary,creature,target:q.targetId,agreements});
+  }
+  if(evidence.length)result.huntSupport=evidence;
+ }
+ if(result.success!==true||c?.kind!=='strike'||c.hit!==true||!Number.isSafeInteger(c.damage)||c.damage<=0||!animal?.wildlife?.aggressive||t.context?.actorId!==q.actorId||t.combat?.opponent!==c.opponent)return;
+ const agreements=partyAgreements(s,q.actorId).filter(p=>p.rewardShare>0&&together(s,p)&&s.actors[q.actorId].location===t.location&&animal.location===t.location).map(p=>p.id);
+ if(agreements.length)result.huntContribution={actor:q.actorId,target:q.targetId,creature:c.opponent,agreements};
+}
+function huntEvidence(s,receipt,p,actor,creature,death){
+ const r=receipt?.result,x=r?.huntContribution,c=r?.combat,t=s.targets[x?.target];
+ return r?.status==='committed'&&r.success===true&&r.revision>p.revision&&r.revision<=death.revision&&x?.actor===actor&&x.creature===creature&&x.agreements?.includes(p.id)&&t?.context?.actorId===actor&&t.combat?.opponent===creature&&c?.kind==='strike'&&c.opponent===creature&&c.hit===true&&Number.isSafeInteger(c.damage)&&c.damage>0;
+}
+function huntSupportEvidence(s,receipt,p,actor,creature,death){
+ const r=receipt?.result,c=r?.combat;
+ if(r?.status!=='committed'||r.success!==true||r.revision<=p.revision||r.revision>death.revision||c?.kind!=='strike'||c.hit!==true)return false;
+ return (r.huntSupport??[]).some(x=>{
+  if(x.actor!==actor||x.beneficiary!==p.companion||x.creature!==creature||!x.agreements?.includes(p.id))return false;
+  const t=s.targets[x.target],b=t?.combat;
+  if(b?.kind!=='strike'||b.opponent!==c.opponent)return false;
+  return x.kind==='cover'?c.coordination?.cover===actor&&Number.isSafeInteger(c.coordination.absorbed)&&c.coordination.absorbed>0&&t.context?.actorId===creature&&b.opponent===p.companion:x.kind==='opening'&&c.coordination?.opening===actor&&Number.isSafeInteger(c.damage)&&c.damage>0&&t.context?.actorId===p.companion&&b.opponent===creature;
+ });
+}
+// Solo recovery remains unchanged. Cooperative recovery requires a
+// companion's fatal strike and actual damage or consumed support.
+export function cooperativeHunt(s,leader,creature){
+ const death=s.lifecycles?.[creature]?.death,t=s.targets[death?.targetId],killer=t?.context?.actorId;
+ if(!death||!killer||killer===leader||t.combat?.kind!=='strike'||t.combat.opponent!==creature||t.combat.fatal!==true)return;
+ const p=partyAgreements(s,leader).find(p=>p.leader===leader&&p.companion===killer&&p.rewardShare>0&&p.revision<death.revision);
+ if(!p)return;
+ const entries=Object.entries(s.history??{});
+ const finish=entries.find(([,h])=>h.result?.revision===death.revision&&h.result?.combat?.fatal===true&&h.result?.huntContribution?.target===death.targetId&&huntEvidence(s,h,p,killer,creature,death));
+ const contribution=entries.find(([,h])=>h.result?.revision<death.revision&&huntEvidence(s,h,p,leader,creature,death)||huntSupportEvidence(s,h,p,leader,creature,death));
+ return finish&&contribution?{agreement:p.id,leader,killer,contribution:contribution[0],finish:finish[0]}:undefined;
+}
 export function prepareHuntContract(s,q,t){
  const h=t.goods.huntContract;if(!h)return null;
  const a=s.actors[q.actorId],death=s.lifecycles[h.actor]?.death,strike=s.targets[death?.targetId];
  if(!member(s,q.actorId)||!has(a,h.qualification))return {reason:'hunt-license'};
- if(!death||strike?.context?.actorId!==q.actorId||strike.combat?.opponent!==h.actor||strike.combat.fatal!==true||s.targets[h.trophy].goods.uses!==0)return {reason:'hunt-evidence'};
- return {actor:q.actorId,target:q.targetId,creature:h.actor,qualification:h.qualification};
+ if(!death||strike?.combat?.opponent!==h.actor||strike.combat.fatal!==true||s.targets[h.trophy].goods.uses!==0)return {reason:'hunt-evidence'};
+ let cooperative;
+ if(strike.context?.actorId!==q.actorId){
+  cooperative=cooperativeHunt(s,q.actorId,h.actor);
+  if(!cooperative||s.actors[cooperative.killer].location!==a.location||!Object.values(s.history??{}).some(h0=>{const r=h0.result,x=r?.inventory?.cooperativeHunt;return r?.success===true&&r.revision>death.revision&&r.inventory?.carcass===h.actor&&x?.agreement===cooperative.agreement&&x.leader===q.actorId&&x.contribution===cooperative.contribution&&x.finish===cooperative.finish;}))return {reason:'hunt-evidence'};
+ }
+ if(cooperative){const p=partyEntry(s,cooperative.agreement),balance=s.economy.balances[cooperative.killer],share=portion(t.goods.price,p.rewardShare);if(!Number.isSafeInteger(balance)||!Number.isSafeInteger(balance+share))return {reason:'overflow'};}
+ return {actor:q.actorId,target:q.targetId,creature:h.actor,qualification:h.qualification,...(cooperative?{cooperative}: {})};
 }
 export function validateHuntReport(s,t){
  const p=t.profession;if(p.huntReport===undefined)return;
@@ -32,19 +88,25 @@ export function prepareHuntReport(s,q,t){
  if(!member(s,q.actorId)||!Object.values(s.history).some(x=>x.result?.status==='committed'&&x.result.success===true&&x.result.inventory?.huntContract?.actor===q.actorId&&x.result.inventory.huntContract.target===target))return {reason:'hunt-report-evidence'};
  return {target};
 }
-// A posted survey contract pays for a real finding and the return of a
-// physical sample. It does not buy the sample or confer a travel right.
+// A posted survey contract pays for field evidence, not a travel right.
+// Site reports preserve their sample rule. Aperture reports use an actual
+// personal survey receipt and need no manufactured physical trophy.
+const apertureReport=(s,r)=>!!s.targets[r?.survey]?.context?.riftSurvey;
+const surveyed=(s,actor,target,after=-1)=>Object.values(s.history??{}).some(h=>{const x=h.result;return x?.success===true&&x.revision>after&&x.discovery?.survey?.actor===actor&&x.discovery.survey.target===target;});
 export function validateSurveyReport(s,t){
  const p=t.profession,r=p.surveyReport;if(r===undefined)return;
  const survey=s.targets[r?.survey],item=s.goods?.items[r?.sample];
- if(!r||Object.keys(r).some(k=>!['survey','sample','collection','companion','agreement','wageShare','feeShare'].includes(k))||p.kind!=='work'||p.profession!=='adventuring'||p.uses>1||!p.requiresSkills.includes('fieldcraft')||!survey?.context?.sharedSurvey||!survey.context.siteSurvey||!survey.context.successFacts.length||survey.location===t.location||item?.kind!=='material')throw Error('invalid survey report');
+ if(!r||Object.keys(r).some(k=>!['survey','sample','collection','companion','agreement','wageShare','feeShare'].includes(k))||p.kind!=='work'||p.profession!=='adventuring'||p.uses>1||!p.requiresSkills.includes('fieldcraft')||!survey?.context?.sharedSurvey||!survey.context.successFacts.length)throw Error('invalid survey report');
+ const aperture=apertureReport(s,r);
+ if(aperture){if(Object.hasOwn(r,'sample')||Object.hasOwn(r,'collection')||!survey.context.riftSurvey)throw Error('invalid aperture report');}
+ else if(!survey.context.siteSurvey||survey.location===t.location||item?.kind!=='material')throw Error('invalid survey report');
  // A site-specific collection target can establish a local material's
  // provenance when its existing material profile names the region rather
  // than the location ID. Preserve the original frontier mineral rule.
  if(Object.hasOwn(r,'collection')){
   const source=s.targets[r.collection],g=source?.goods;
   if(source?.location!==survey.location||g?.kind!=='gather'||g.item!==r.sample||!g.harvest||s.wildSpecies?.[g.harvest.species]?.family!=='plant'||!survey.context.successFacts.includes(s.wildSpecies[g.harvest.species].fact)||p.employer!==guild||!p.requiresQualifications.includes('field-license')||t.affiliation?.id!==guild)throw Error('invalid survey collection');
- }else if(item.material?.origin!==survey.location)throw Error('invalid survey report');
+ }else if(!aperture&&item.material?.origin!==survey.location)throw Error('invalid survey report');
  const joint=['companion','agreement','wageShare','feeShare'].some(k=>Object.hasOwn(r,k));
  if(joint){const a=s.targets[r.agreement]?.social,report=Object.keys(s.targets).find(k=>s.targets[k]===t);
   if(!a||a.kind!=='expedition-agreement'||a.report!==report||a.npc!==r.companion||!s.actors[a.leader]?.living||a.leader===a.npc||!Object.hasOwn(s.economy.balances,r.companion)||!Number.isSafeInteger(r.wageShare)||r.wageShare<=0||r.wageShare>=p.wage||!Number.isSafeInteger(r.feeShare)||r.feeShare<0||r.feeShare>p.fee)throw Error('invalid cooperative survey terms');
@@ -107,18 +169,19 @@ export function localExpeditionOptions(s,actorId){
 export function prepareSurveyReport(s,q,t){
  const r=t.profession.surveyReport;if(!r)return null;
  const a=s.actors[q.actorId],survey=s.targets[r.survey];
- if(!survey.context.successFacts.every(k=>a.knowledge.includes(k))||!(s.goods?.stocks?.[q.actorId]?.[r.sample]>0))return {reason:'survey-report-evidence'};
+ const aperture=apertureReport(s,r);
+ if(!survey.context.successFacts.every(k=>a.knowledge.includes(k))||(aperture?!surveyed(s,q.actorId,r.survey):!(s.goods?.stocks?.[q.actorId]?.[r.sample]>0)))return {reason:'survey-report-evidence'};
  if(r.companion){
   const b=s.actors[r.companion],agreement=s.targets[r.agreement].social;
   const acceptance=expeditionDecision(s,r.agreement);
   const after=acceptance?.revision??Number.MAX_SAFE_INTEGER;
-  const contribution=Object.values(s.history??{}).some(h=>{const x=h.result;return x?.success===true&&x.revision>after&&x.discovery?.survey?.actor===r.companion&&x.discovery.survey.target===r.survey;})||b.agency.memory.some(e=>e.actorId===r.companion&&e.targetId===r.survey&&e.intent==='attempt'&&e.outcome==='success'&&e.revision>after);
+  const contribution=surveyed(s,r.companion,r.survey,after)||(!aperture&&b.agency.memory.some(e=>e.actorId===r.companion&&e.targetId===r.survey&&e.intent==='attempt'&&e.outcome==='success'&&e.revision>after));
   if(agreement.leader!==q.actorId||acceptance?.outcome!=='accepted'||!contribution||!activePerson(s,r.companion)||b.location!==t.location||!survey.context.successFacts.every(k=>b.knowledge.includes(k)))return {reason:'expedition-agreement'};
   if(s.economy.balances[r.companion]<r.feeShare)return {reason:'funds'};
   if(s.economy.balances[r.companion]-r.feeShare>Number.MAX_SAFE_INTEGER-r.wageShare)return {reason:'overflow'};
-  return {survey:r.survey,sample:r.sample,companion:r.companion,wageShare:r.wageShare,feeShare:r.feeShare,agreement:r.agreement,leader:q.actorId,...(r.collection?{collection:r.collection}:{})};
+  return {survey:r.survey,...(aperture?{rift:survey.context.riftSurvey}:{sample:r.sample}),companion:r.companion,wageShare:r.wageShare,feeShare:r.feeShare,agreement:r.agreement,leader:q.actorId,...(r.collection?{collection:r.collection}:{})};
  }
- return {survey:r.survey,sample:r.sample,...(r.collection?{collection:r.collection}:{})};
+ return {survey:r.survey,...(aperture?{rift:survey.context.riftSurvey}:{sample:r.sample}),...(r.collection?{collection:r.collection}:{})};
 }
 export function validateHunterCounter(s,t){
  const key=t.combat.hunterKit;if(key===undefined)return;
@@ -185,6 +248,13 @@ export function partyCanSupport(s,id){
  const p=partyActive(s,id);
  return p&&!partyWithdrawalWilling(s,p)?p:undefined;
 }
+// Licensed fieldworkers may judge a proposed professional collaboration by
+// earned guild reputation as well as personal history. This is not friendship,
+// does not modify trust, and never overrides hostility, health or commitments.
+function fieldConfidence(s,leader,companion){
+ const c=s.actors[leader]?.career?.adventuring,b=s.actors[companion];
+ return member(s,leader)&&member(s,companion)&&has(s.actors[leader],'field-license')&&b.career?.adventuring?.skills.includes('fieldcraft')&&(c?.reputation??0)>=2?45:0;
+}
 export function preparePartyDialogue(s,q,npcId,disposition,seconds){
  const p=q.inputs,a=q.actorId,b=s.actors[npcId];
  if(!['invite-party','leave-party','share-party-expense'].includes(p?.purpose))return null;
@@ -210,7 +280,7 @@ export function preparePartyDialogue(s,q,npcId,disposition,seconds){
  if(['rewardShare','expenseShare'].some(k=>active.reduce((sum,x)=>sum+(x[k]??0),0)+terms[k]>100))return {reason:'party-terms'};
  if((terms.rewardShare||terms.expenseShare)&&![a,npcId].every(id=>Number.isSafeInteger(s.economy?.balances?.[id])))return {reason:'party-account'};
  const n=b.agency,person=n.personality,h=b.living.health;
- if(disposition<25+Math.floor(person.caution/4)||person.ambition+person.diligence<100||h.hp*2<h.maxHp)return reply('declined','I am not willing to travel with you.');
+ if(disposition< -20||disposition+fieldConfidence(s,a,npcId)<25+Math.floor(person.caution/4)||person.ambition+person.diligence<100||h.hp*2<h.maxHp)return reply('declined','I am not willing to travel with you.');
  return reply('accepted','We can travel together, but my decisions and belongings remain my own.',{kind:'accepted',id:q.requestId,revision:s.revision+1,leader:a,companion:npcId,targetId:q.targetId,...(terms.rewardShare||terms.expenseShare?terms:{})});
 }
 // Only companions actually present at a leader's movement or combat contact
@@ -229,7 +299,9 @@ function partyGoals(s,a,allowTravel){
   const m=n.memory.findLast(e=>e.actorId===p.leader&&e.outcome==='party-departure'&&e.revision>p.revision);
   if(!m||n.memory.some(e=>e.actorId===a&&e.intent==='move'&&e.revision>m.revision))continue;
   const t=s.targets[m.targetId],route=t?.travel;
-  if(!route||t.location!==actor.location||t.secret||route.concealed||route.knowledge&&!actor.knowledge.includes(route.knowledge))continue;
+  // Witnessing a departure is not discovery. A concealed route may be
+  // followed only when the companion already knows its actual access fact.
+  if(!route||t.location!==actor.location||t.secret||route.concealed&&!route.knowledge||route.knowledge&&!actor.knowledge.includes(route.knowledge))continue;
   out.push({id:p.id,source:'expedition',targetId:m.targetId,intent:'move',motive:'duty',priority:85,repeat:false,done:false});
  }
  return out;

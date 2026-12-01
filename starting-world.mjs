@@ -68,13 +68,28 @@ function relation(b,a,c,loyalty,respect){
  const r=(trust)=>({trust,respect,affection:loyalty,fear:0,resentment:0,loyalty,dependence:0,compatibility:20});
  b.actors[a].agency.relationships[c]=r(loyalty);b.actors[c].agency.relationships[a]=r(loyalty);
 }
+// Local legal terms for new institutions, not a universal prestige ladder.
+const charterTerms={
+ valedorn:{guild:[16,2],source:'scholars',noble:[24,3]},
+ asteria:{guild:[20,3],source:'artificers',noble:[30,4]},
+ dravaryn:{guild:[18,2],source:'adventurers',noble:[26,3]},
+ lythria:{guild:[18,3],company:[16,2],source:'merchants',noble:[32,4]},
+ elaris:{guild:[16,2],source:'healers',noble:[24,3]}
+};
+const charterRoles=(leader,officer,member)=>({...leaderRoles(leader,member),officer:role(officer,1,['treasury'])});
+function localCharter(region,kind,terms,roles,recognition){
+ return {location:region+'-capital',progress:0,organisation:{id:region,kind:'found',seconds:3600,cost:0,uses:100,founding:{kind,knowledge:'fact-'+region+'-public',minimumCapital:terms[0],fee:terms[1],roles,entryRole:'member',leaderRole:'leader',...(recognition?{recognition}:{})}}};
+}
 function politicalBatches(r){
  let b=batch();const batches=[b];const id=r.id,capital=id+'-capital',court=id+'-royal-house',king=id+'-ruler',heir=id+'-heir',ruin=id+'-ruin';
  b.entities[id]=entity('kingdom',r.name,r.summary,[link('entity',capital),link('entity',court)]);
  b.entities[capital]=entity('city',r.capital,'Royal capital of '+r.name+'; '+r.terrain+'.',[link('entity',id)]);
  b.entities[court]=entity('royal-house',r.court,'Ruling dynasty of '+r.name+'. The court recognises '+r.heir+' as the current heir.',[link('entity',id),link('actor',king),link('actor',heir)]);
  b.entities[ruin]=entity('ruin',r.ruin,r.ruinStory,[link('entity',id)]);
- b.facts['fact-'+id+'-public']=fact(id,r.summary+' The capital is '+r.capital+'; the ruling dynasty is '+r.court+'.');
+ const terms=charterTerms[id],publicLaw=' Local registered guild charters require '+terms.guild[0]+' coins of institutional capital and a '+terms.guild[1]+'-coin filing fee.'+(terms.company?' Merchant companies may instead register with '+terms.company[0]+' capital and a '+terms.company[1]+'-coin fee.':'')+' A closed noble house charter requires recorded genealogy, recognised legitimacy, completed public-service review and at least ten standing in the local '+guilds.find(g=>g[0]===terms.source)[1]+', plus '+terms.noble[0]+' capital and a '+terms.noble[1]+'-coin fee. Recognition confers no territory or offensive licence.';
+ b.facts['fact-'+id+'-public']=fact(id,r.summary+' The capital is '+r.capital+'; the ruling dynasty is '+r.court+'.'+publicLaw);
+ b.targets['charter-'+id+'-guild']=localCharter(id,'guild',terms.guild,charterRoles('Guildmaster','Guild steward','Guild member'));
+ if(terms.company)b.targets['charter-'+id+'-company']=localCharter(id,'company',terms.company,charterRoles('Company director','Factor','Associate'));
  b.facts['fact-'+id+'-issue']=fact(id,r.issue);
  b.facts['fact-'+id+'-ruin']=fact(ruin,r.ruinStory);
  b.targets['road-'+id+'-ruin']=route(capital,ruin,10800);b.targets['road-'+id+'-ruin-return']=route(ruin,capital,10800);
@@ -175,6 +190,14 @@ function guildBatch(g){
  b.organisations[id]=institution({...leaderRoles('Guild master'),...(slug==='artificers'?{quartermaster:role('Expedition quartermaster',1,['treasury'])}:{})},[[actor,'leader']]);b.organisations[id].open=true;
  work(b,id+'-duty',loc,id,'guild-service','administration',['leader']);
  b.targets['join-'+id]={location:loc,progress:0,organisation:{id,kind:'join',seconds:1200,cost:0,uses:100}};
+ if(charterTerms[region].source===slug){
+  b.organisations[id].objectives['public-service-review']={description:'Complete the local public-service register review: '+duty+'.',required:3,progress:0};
+  b.targets[id+'-public-service']={location:loc,progress:0,profession:{kind:'work',profession:'guild-service',minimumCP:0,cost:1,seconds:1800,dc:10,cp:1,uses:365,requiresSkills:[],requiresQualifications:[],skill:'administration',wage:2,fee:0,employer:id,reputation:1,development:{skills:['administration'],challenge:30}},affiliation:{id,roles:['member','leader',...(slug==='artificers'?['quartermaster']:[])],standing:5}};
+  // The same work builds personal standing after the collective review
+  // is complete. Review itself has a separate finite contribution task.
+  b.targets[id+'-public-review']={...structuredClone(b.targets[id+'-public-service']),affiliation:{...b.targets[id+'-public-service'].affiliation,objective:'public-service-review',progress:1}};
+  b.facts[info].text+=' Members may perform paid local register review and administrative service. Completed public-service review and earned standing are recognised evidence for the local noble charter.';
+ }
  return b;
 }
 // Opening residents are genuine actors with existing ordinary careers and
@@ -184,8 +207,15 @@ function communityBatch(c){
  const b=batch(),location=c.region+'-capital',org='power-'+c.institution,id='resident-'+c.id,info='fact-'+c.id;
  b.entities[c.id]=entity('community',c.name,c.summary,[link('entity',location),link('actor',id),link('entity',org)]);
  b.facts[info]=fact(c.id,c.summary);
+ // Public local customs can be learned by any visitor. Personal route lore
+ // remains held by its resident and subject to ordinary dialogue.
+ b.targets['read-'+c.id+'-customs']={location,progress:0,context:{publicNotice:true,description:'Read the local community’s account of its customs and institutions.',seconds:60,cost:0,dc:1,uses:1,requiresKnowledge:[],successFacts:[info]}};
  const bio=person(b,{id,...c.resident,location,story:c.resident.story+' A resident of '+c.name+'.',job:career(c.profession,[c.skill],4,2),org,share:[info,'fact-'+org,'fact-'+c.region+'-public']});
  b.backgrounds[id].memberships={[org]:{fact:bio,role:'member',standing:1}};
+ // Community-facing ordinary fieldwork, not a racial job or free credential.
+ const duty=c.id+'-community-duty';
+ b.targets[duty]={location,progress:0,profession:{kind:'work',profession:c.profession,minimumCP:0,cost:1,seconds:1800,dc:5,cp:1,uses:6,requiresSkills:[c.skill],requiresQualifications:[],requiresKnowledge:[info],wage:2,fee:0,employer:org,reputation:1,development:{skills:[c.skill],challenge:35}},affiliation:{id:org,roles:['member','leader'],standing:1}};
+ b.actors[id].agency.goals.push({id:'community-duty',intent:'work',targetId:duty,motive:'duty',priority:65,repeat:false,done:false,requiresKnowledge:info});
  if(c.routeLore){
   const lore=c.routeLore,topic='fact-'+c.id+'-passage',destination=c.region+'-ruin',out=c.id+'-passage',back=out+'-return';
   b.facts[topic]=fact(c.id,lore.description);
@@ -211,7 +241,11 @@ export function createStartingWorld({campaignId,playerName,region,playerAge,seed
  const base=batch();base.accounts.push('a');base.stocks.a={};base.lifecycles.a={ageSeconds:playerAge*YEAR};
  base.professions={governance:prof(['administration','diplomacy'],'Court assistant','Senior administrator'),scholarship:prof(['research','instruction'],'Scholar','Senior scholar'),'guild-service':prof(['administration','assessment'],'Guild assistant','Senior guild officer')};
  Object.assign(base.professions,regionalPowerProfessions(prof),faithProfessions(prof),{adventuring:adventurerProfession()},huntCraftProfessions());
- base.professions.scholarship.qualifications.push('concord-742-research');base.professions.scholarship.talent={research:'academic'};
+ base.professions.scholarship.qualifications.push('concord-742-research');base.professions.scholarship.talent={research:'academic',instruction:'instruction'};
+ base.professions.governance.talent={administration:'administration',diplomacy:'diplomacy'};
+ base.professions['guild-service'].talent={administration:'administration',assessment:'academic'};
+ base.professions.smithing.talent={forging:'metalwork',enchantment:'inscription'};
+ base.professions.alchemy.talent={preparation:'biological-craft'};
  base.entities['continental-registers']=entity('archive','Continental Register Office','Published historical assessment records from participating scholarly institutions.');
  for(const r of registerDefinitions)base.facts[r.fact]=fact('continental-registers',r.title+'. '+r.basis+' '+r.entries.map((e,i)=>(i+1)+'. '+e.name+(e.score!==undefined?' ('+e.score+'/100)':'')).join('; '));
  base.facts[CIRCLE_CONTEST_FACT]=fact('continental-registers','Opening season student circle project competition: the first circle to complete twelve verified project contributions during the season earns a 25-coin academy grant payable to its treasury.');
@@ -236,6 +270,8 @@ export function createStartingWorld({campaignId,playerName,region,playerAge,seed
  for(const r of regions){s=register(s,nativeAcademyExtension(r),r.id+'-arcane-refinement');s=register(s,soulTraining(r,s.soulLaws['foundation-soul']),r.id+'-soul-training');}
  for(const [i,b] of arcaneHigherCurriculum(s).entries())s=register(s,b,'arcane-higher-curriculum-'+i);
  for(const g of guilds)s=register(s,guildBatch(g),'guild-'+g[0]);
+ const nobleCharters={};for(const r of regions){const terms=charterTerms[r.id];nobleCharters['charter-'+r.id+'-noble-house']=localCharter(r.id,'noble-house',terms.noble,charterRoles('Head of House','House steward','House member'),{source:'guild-'+terms.source,objective:'public-service-review',minimumStanding:10,legitimacy:['recognised']});}
+ s=register(s,{targets:nobleCharters},'regional-noble-charters');
  s=register(s,runicWorkshop({batch,entity,link}),'continental-runic-workshop');
  s=register(s,runicHigherWorkshop({entity,link,route}),'continental-runic-higher-workshop');
  s=register(s,runicApexWorkshop({entity,link,route}),'continental-runic-apex-workshop');

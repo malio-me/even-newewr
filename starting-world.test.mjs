@@ -3,7 +3,7 @@ import {scopeLeaves} from './world-scope.mjs';
 import assert from 'node:assert/strict';
 import {createStartingWorld} from './starting-world.mjs';
 import {regions,guilds,YEAR,mortalCommunities} from './starting-world-data.mjs';
-import {resolve,validate,view,nextNpcTurn,worldView} from './engine.mjs';
+import {resolve,validate,view,nextNpcTurn,worldView,inspectCivicOrders,inspectOrganisationAction} from './engine.mjs';
 // Build each canonical configuration once per test file. The cache is
 // test-only and never handed to an action or an assertion that mutates it.
 // Tests of fresh creation/determinism deliberately call buildOpening again.
@@ -77,8 +77,8 @@ test('a native hereditary awakening follows a paid resolved action and remains p
 import {EXAM_EDITION,EXAM_FACT} from './starting-world-academics.mjs';
 test('expanded academy has individual faculty and students; academic talent affects actual apprenticeship mastery',()=>{
  let s=start('asteria');assert.equal(s.actors['asteria-student-3'].living.name,'Tessa Vale');assert.equal(s.organisations['asteria-academy'].members['asteria-faculty-2'].role,'assistant');
- const actorId='asteria-student-3';s.time=3600;s.actors[actorId].agency.goals=[{id:'test-apprentice',intent:'apprentice',targetId:'asteria-research-apprentice',motive:'growth',priority:100,repeat:false,done:false}];const q={...req(s,'npc-turn',actorId),actorId};
- const r=resolve(s,q,'world');assert.equal(r.result.success,true,JSON.stringify(r.result));validate(r.state);assert.equal(r.state.actors[actorId].career.scholarship.mastery.research,28);assert.equal(r.result.occupation.coinDelta,-1);
+ const actorId='asteria-student-3';assert.equal(s.actors[actorId].living.development.potential.find(g=>g.disciplines.includes('academic')).profile,'SS');assert.equal(s.targets['asteria-research-apprentice'].profession.development.challenge,40);s.time=3600;s.actors[actorId].agency.goals=[{id:'test-apprentice',intent:'apprentice',targetId:'asteria-research-apprentice',motive:'growth',priority:100,repeat:false,done:false}];const q={...req(s,'npc-turn',actorId),actorId};
+ const r=resolve(s,q,'world');assert.equal(r.result.success,true,JSON.stringify(r.result));validate(r.state);assert.equal(r.state.actors[actorId].career.scholarship.mastery.research,40);assert.equal(r.result.occupation.coinDelta,-1);
  assert.deepEqual(resolve(r.state,q,'world').result,r.result);
 });
 test('real examinations require local enrolment, age, knowledge, mastery and time; marks persist and are only locally published',()=>{
@@ -88,11 +88,11 @@ test('real examinations require local enrolment, age, knowledge, mastery and tim
  s.time=3600;s.actors[actorId].agency.goals=[goal('qualify','asteria-research-exam')];assert.equal(turn(s).result.reason,'no-feasible-goal');
  s.actors[actorId].agency.goals=[goal('apprentice','asteria-research-apprentice')];const learned=turn(s);assert.equal(learned.result.success,true);s=learned.state;clock(s,86400);s.actors[actorId].agency.goals=[goal('qualify','asteria-research-exam')];
  const q={...req(s,'npc-turn',actorId),actorId},r=resolve(s,q,'world');assert.equal(r.result.success,true,JSON.stringify(r.result));validate(r.state);s=r.state;
- assert.equal(r.result.occupation.assessment.score,28);assert.equal(r.result.occupation.assessment.edition,EXAM_EDITION);assert.equal(r.result.occupation.qualification,'concord-742-research');
+ assert.equal(r.result.occupation.assessment.score,40);assert.equal(r.result.occupation.assessment.edition,EXAM_EDITION);assert.equal(r.result.occupation.qualification,'concord-742-research');
  const repeat=structuredClone(s);repeat.time+=3600;repeat.actors[actorId].agency.goals=[goal('qualify','asteria-research-exam')];assert.equal(turn(repeat).result.reason,'no-feasible-goal');assert.deepEqual(resolve(s,q,'world').result,r.result);
  assert.equal(view(s,actorId,'world').academicBoards[0].entries[0].name,'Tessa Vale');assert.equal(view(s,'a','player').academicBoards,undefined);
- assert.equal(view(s,'asteria-student-1','world').academicBoards[0].entries[0].score,28);
- const other=structuredClone(s);other.actors[actorId].location='valedorn-academy';assert.equal(view(other,actorId,'world').academicAssessments[0].score,28);
+ assert.equal(view(s,'asteria-student-1','world').academicBoards[0].entries[0].score,40);
+ const other=structuredClone(s);other.actors[actorId].location='valedorn-academy';assert.equal(view(other,actorId,'world').academicAssessments[0].score,40);
  const bad=structuredClone(s);Object.values(bad.academicAssessments)[0].score=99;assert.throws(()=>validate(bad),/invalid academic assessment record/);
 });
 
@@ -607,7 +607,7 @@ test('fresh-world system windows reflect actual health, opening funds and confir
  const updated=inspectWindows(latest,s.campaignId,'player','a');assert.equal(updated.windows.find(x=>x.kind==='character').rows.find(x=>x.label==='Coins').value,9);assert.equal(updated.windows.find(x=>x.kind==='inventory').rows[0].value,2);assert.deepEqual(reconcileWindows(latest,q,'player'),notice);
 });
 
-import {prepareGameplay,reconcileGameplay,inspectGameplay,inspectLocalGameplay,inspectInstitutions,executeGameplay} from './gameplay.mjs';
+import {prepareGameplay,reconcileGameplay,inspectGameplay,inspectLocalGameplay,inspectInstitutions,executeGameplay,inspectProgression} from './gameplay.mjs';
 test('integrated campaign turn commits one real player purchase and two independent world turns, then replays without extra simulation',()=>{
  const s=start(),snap={revision:'opening',text:JSON.stringify(s)},q=req(s,'buy','grain-road-buy');
  const p=prepareGameplay(snap,q,'player',{worldTurns:2});assert.equal(p.kind,'write');const n=JSON.parse(p.after);validate(n);assert.equal(n.revision,s.revision+3);assert.equal(n.goods.stocks.a['highmere-grain'],2);assert.equal(n.economy.balances.a,9);
@@ -681,8 +681,15 @@ test('Ironwatch relief district turns earned professional qualifications and act
  assert.equal(options().some(x=>x.targetId===service),true);
  // Six days of real travel exhaust the district's limited grain reserve.
  assert.equal(act('move','road-dravaryn-valedorn').success,true);
+ const provision='ironwatch-provision-call',notice=structuredClone(s.worldEvents[provision]);
+ assert.equal(notice.status,'open');assert.ok(notice.openingProvisions<=5);
  assert.equal(act('move','road-valedorn-dravaryn').success,true);
  assert.equal(s.worldEvents[event].status,'open');assert.equal(s.civilianSettlements[district].shortageDays,2);
+ // The outbound journey opened the finite three-day provisioning notice.
+ // Returning at its deadline expires the notice, not the ordinary service.
+ assert.equal(s.worldEvents[provision].status,'expired');assert.ok(s.worldEvents[provision].closedAt>=notice.closesAt);
+ assert.equal(s.worldEvents[provision].openedAt,notice.openedAt);assert.equal(s.worldEvents[provision].openingProvisions,notice.openingProvisions);
+ assert.equal(s.worldEventLaws['ironwatch-provision-call'].response,'ironwatch-buy-provisions');
  const before=s.economy.balances.a,treasury=s.economy.balances[district],materials=s.goods.stocks[district][salt],grievances=s.civilianSettlements[district].governance.grievances;
  const done=act('attempt',service);assert.equal(done.success,true,JSON.stringify(done));assert.equal(done.military.worker,'a');
  assert.equal(s.economy.balances.a,before+4);assert.equal(s.economy.balances[district],treasury-4);assert.equal(s.goods.stocks[district][salt],materials-2);
@@ -725,6 +732,7 @@ test('mixed mortal communities are actual independent residents with shared inst
   assert.equal(a.location,c.region+'-capital');assert.equal(s.world.entities[c.id].kind,'community');assert.ok(a.knowledge.includes('fact-'+c.id));
   assert.equal(s.organisations[org].members[id].role,'member');assert.ok(a.career[c.profession].skills.includes(c.skill));assert.equal(a.career[c.profession].qualifications.length,0);
   assert.equal(a.living.development,undefined);
+  const duty=s.targets[c.id+'-community-duty'];assert.deepEqual(duty.profession.requiresKnowledge,['fact-'+c.id]);assert.equal(duty.profession.employer,org);assert.equal(duty.affiliation.id,org);assert.ok(duty.profession.wage>0);
  }
  const c=mortalCommunities.find(c=>c.region==='dravaryn'),id='resident-'+c.id,org='power-'+c.institution,info='fact-'+c.id;
  assert.ok(s.actors.a.knowledge.includes(info));assert.ok(!s.actors.a.knowledge.includes('fact-tidehaven-lanternquay'));
@@ -734,6 +742,8 @@ test('mixed mortal communities are actual independent residents with shared inst
  const q={...req(s,'npc-turn',id),actorId:id},r=resolve(s,q,'world');
  assert.equal(r.result.status,'committed',JSON.stringify(r.result));assert.equal(r.result.npcAction.targetId,org+'-training');assert.equal(r.result.success,true);assert.equal(r.state.actors[id].career[c.profession].cp,before+1);validate(r.state);
  assert.deepEqual(resolve(r.state,q,'world').result,r.result);
+ s=r.state;const travel=resolve(s,req(s,'move','road-dravaryn-valedorn'),'player');assert.equal(travel.result.status,'committed',JSON.stringify(travel.result));s=travel.state;
+ const foreign='fact-highmere-reedwalk';assert.ok(!s.actors.a.knowledge.includes(foreign));const notice=resolve(s,req(s,'attempt','read-highmere-reedwalk-customs'),'player');assert.equal(notice.result.status,'committed',JSON.stringify(notice.result));assert.ok(notice.result.discovery.learned.includes(foreign));assert.ok(!notice.state.actors.a.knowledge.includes('fact-highmere-reedwalk-passage'));validate(notice.state);
 });
 
 test('experienced opening and seeded coherent random identity reuse actual historical careers and saved RNG',()=>{
@@ -858,6 +868,7 @@ test('G03 academy: earn faculty confidence, secure a real lesson and develop Arc
  const coins=s.economy.balances.a;
  assert.equal(coins,12);assert.equal(s.arcane.a.circle,-1);assert.equal(s.actors.a.career,undefined);
  await act('move','road-lythria-academy');await act('join','join-'+academy);assert.equal(s.economy.balances.a,coins-1);
+ const unready=await provider.read(),early=await executeGameplay(provider,req(s,'cultivate-runic','lythria-runic-study'),'player',{worldTurns:0});assert.equal(early.status,'rejected');assert.deepEqual(await provider.read(),unready);
  assert.ok(!(await projection()).mentorshipOptions?.some(x=>x.targetId===lesson));
  const premature={...req(s,'apprentice',lesson)};assert.equal((await executeGameplay(provider,premature,'player',{worldTurns:0})).status,'rejected');
  const ask={purpose:'request-mentorship',target:lesson,utterance:'Would you consider supervising my research?'};
@@ -880,5 +891,35 @@ test('G03 academy: earn faculty confidence, secure a real lesson and develop Arc
  }
  for(let i=0;i<8&&!s.arcane.a.spells['academy-luminous-lance'];i++)await act('cultivate-arcane','lythria-arcane-weave');
  assert.ok(s.arcane.a.spells['academy-luminous-lance']);assert.equal(s.arcane.a.circle,0);
+ // A second discipline is not assigned at creation or by a GM patch.
+ const progression=async()=>inspectProgression(await provider.read(),s.campaignId,'player','a').options;
+ assert.equal(s.runic?.a,undefined);const nativeBefore=structuredClone(s.arcane.a),potentialBefore=structuredClone(s.actors.a.living.development.potential);
+ const choices=await progression(),runic=choices.find(x=>x.targetId==='lythria-runic-study');
+ assert.ok(runic);assert.equal(runic.source,'academic-enrollment');assert.ok(choices.some(x=>x.targetId==='lythria-arcane-practice'));
+ const beforeEnroll=await provider.read();assert.deepEqual(await progression(),choices);assert.deepEqual(await provider.read(),beforeEnroll);
+ const registered=await act(runic.intent,runic.targetId);assert.equal(s.runic.a.order,0);assert.deepEqual(s.arcane.a,nativeBefore);
+ for(const p of potentialBefore)assert.deepEqual(s.actors.a.living.development.potential.find(x=>x.group===p.group),p);
+ const learnedGroups=structuredClone(s.actors.a.living.development.potential),afterEnroll=await provider.read();
+ assert.deepEqual(await executeGameplay(provider,registered.q,'player',{worldTurns:5}),registered.out);assert.deepEqual(await provider.read(),afterEnroll);
+ for(let j=0;j<8&&!s.runic.a.study['structure-bind'];j++)await act('cultivate-runic','lythria-runic-study');
+ assert.ok(s.runic.a.study['structure-bind']>0);assert.deepEqual(s.actors.a.living.development.potential,learnedGroups);
+ assert.ok(!(await progression()).some(x=>x.source==='academic-enrollment'&&x.discipline==='runic'));
  assert.ok(s.economy.balances.a>=0);assert.ok(s.actors.a.mana>=0);validate(s);
+});
+
+
+test('fresh local institutions expose earned charters, paid public service and ordinary player founding',()=>{
+ let s=start();const actor='a',principal='player',region='valedorn',source='guild-scholars';
+ for(const r of regions){const guild=s.targets['charter-'+r.id+'-guild'],noble=s.targets['charter-'+r.id+'-noble-house'];assert.equal(guild.organisation.id,r.id);assert.equal(noble.organisation.founding.kind,'noble-house');assert.ok(s.organisations[noble.organisation.founding.recognition.source].objectives['public-service-review']);}
+ const initial=inspectCivicOrders(s,actor,principal);assert.ok(initial.charters.some(x=>x.targetId==='charter-valedorn-guild'));assert.ok(initial.charters.some(x=>x.targetId==='charter-valedorn-noble-house'));assert.ok(!initial.charters.some(x=>x.registrar==='lythria'));
+ const target='charter-valedorn-guild',inputs={founding:{name:'Highmere Lanterns',capital:16,open:true}};
+ assert.equal(inspectOrganisationAction(s,actor,principal,target,'found',inputs).reason,'funds');
+ s.actors.a.attribute=100;const perform=(intent,targetId,inputs)=>{const q={...req(s,intent,targetId),...(inputs?{inputs}:{})},out=resolve(s,q,principal);assert.equal(out.result.status,'committed',JSON.stringify(out.result));assert.equal(out.result.success,true,JSON.stringify(out.result));s=out.state;return out.result;};
+ const notice=resolve(s,{campaignId:s.campaignId,requestId:'test-charter-notice',expectedRevision:s.revision,rulesVersion:s.rulesVersion,intent:'gm-reveal',inputs:{actorId:'a',facts:['fact-'+source]}},'gm');assert.equal(notice.result.status,'committed');s=notice.state;
+ perform('join','join-'+source);
+ const coins=s.economy.balances.a,treasury=s.economy.balances[source];
+ for(let i=0;i<3;i++)perform('work',source+'-public-review');
+ assert.equal(s.organisations[source].objectives['public-service-review'].progress,3);assert.equal(s.organisations[source].members.a.standing,15);assert.equal(s.economy.balances.a,coins+6);assert.equal(s.economy.balances[source],treasury-6);
+ const preview=inspectOrganisationAction(s,actor,principal,target,'found',inputs);assert.equal(preview.ready,true,JSON.stringify(preview));const prior=s.economy.balances[region],result=perform('found',target,preview.inputs),id=result.institution.id;
+ assert.equal(s.economy.balances[region],prior+2);assert.equal(s.economy.balances[id],16);assert.equal(s.organisations[id].members.a.role,'leader');assert.equal(s.economy.balances.a,coins+6-18);validate(s);
 });
